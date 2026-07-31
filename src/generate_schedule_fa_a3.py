@@ -17,10 +17,20 @@ def parse_date(date_str):
     return datetime.strptime(date_str, "%b-%d-%Y")
 
 
+def _debug_output_path(output_file):
+    """Derive the debug file path by inserting '_debug' before the extension."""
+    base, ext = os.path.splitext(output_file)
+    return f"{base}_debug{ext or '.csv'}"
+
+
 def get_stock_prices(year, ticker="AMZN"):
-    """Fetch AMZN stock prices for given year from Yahoo Finance"""
+    """Fetch stock prices for the given calendar year from Yahoo Finance.
+
+    yfinance's `end` parameter is EXCLUSIVE, so to include 31 Dec we pass
+    1 Jan of the following year as the end bound.
+    """
     start_date = f"{year}-01-01"
-    end_date = f"{year}-12-31"
+    end_date = f"{year + 1}-01-01"
     stock = yf.Ticker(ticker)
     hist = stock.history(start=start_date, end=end_date)
     return hist
@@ -108,28 +118,62 @@ def calculate_peak_and_closing(quantity, year, stock_prices, sbi_rates_cache, pd
         else None
     )
 
-    return peak_value, closing_balance
+    return (
+        peak_value,
+        closing_balance,
+        peak_date_dt,
+        float(peak_price),
+        closing_date_dt,
+        float(closing_price),
+    )
 
 
-def generate_schedule_fa_a3(input_file, output_file, pdf_dir, ticker="AMZN"):
-    """Generate Schedule FA A3 report from RSU details"""
+def generate_schedule_fa_a3(input_file, output_file, pdf_dir, reporting_year, ticker="AMZN"):
+    """Generate Schedule FA A3 report from RSU details.
 
-    # Read RSU details first to determine years
+    Schedule FA's reporting period is the calendar year (Jan-Dec) that ends
+    during the relevant financial year (e.g. calendar year 2024 for AY 2025-26).
+    Peak value and closing balance for EVERY lot held during the period are
+    measured over this single reporting calendar year -- not the lot's own
+    acquisition year. Only the initial value uses the lot's vest-date rate.
+    """
+
+    # Read RSU details
     with open(input_file, "r") as f:
         reader = csv.DictReader(f)
         rsu_data = list(reader)
-    
-    # Determine unique years from acquisition dates
-    years = set()
-    for row in rsu_data:
-        acquisition_date = parse_date(row["Date Acquired"])
-        years.add(acquisition_date.year)
-    
-    # Fetch stock prices for all relevant years
-    stock_prices_by_year = {}
-    for year in years:
-        print(f"Fetching {ticker} stock prices for {year}...")
-        stock_prices_by_year[year] = get_stock_prices(year, ticker)
+
+    # Fetch stock prices once, for the reporting calendar year. This same
+    # series is used to derive peak and closing values for all lots.
+    print(f"Fetching {ticker} stock prices for reporting year {reporting_year}...")
+    reporting_year_prices = get_stock_prices(reporting_year, ticker)
+    if reporting_year_prices.empty:
+        raise ValueError(
+            f"No {ticker} stock price data returned for {reporting_year}. "
+            "Check the ticker symbol and that the reporting year is not in the future."
+        )
+
+    print(
+        "NOTE: Peak value is determined by the highest USD closing stock price of "
+        "the year; the SBI exchange rate for that date is then applied. The peak "
+        "date is NOT chosen by maximizing the INR value (price x rate), so in a "
+        "year with large rupee movement the true INR peak could fall on a "
+        "different date."
+    )
+
+    # Console summary of the stock prices driving peak/closing (same per share
+    # for every lot in this reporting year).
+    _peak_date = reporting_year_prices["Close"].idxmax().date()
+    _peak_price = float(reporting_year_prices["Close"].max())
+    _closing_date = reporting_year_prices.index[-1].date()
+    _closing_price = float(reporting_year_prices["Close"].iloc[-1])
+    print(
+        f"{ticker} {reporting_year} peak close    : {_peak_date}  USD {_peak_price:.2f}"
+    )
+    print(
+        f"{ticker} {reporting_year} closing (last trading day): "
+        f"{_closing_date}  USD {_closing_price:.2f}"
+    )
 
     # Cache for SBI rates
     sbi_rates_cache = {}
@@ -156,82 +200,128 @@ def generate_schedule_fa_a3(input_file, output_file, pdf_dir, ticker="AMZN"):
         data["initial_value_usd"] += cost_usd
         data["quantity"] += quantity
 
-    # Write Schedule FA A3
+    # Column layout. TEMPLATE_FIELDS must match the official ITR Schedule FA
+    # CSV template exactly (order + names). DEBUG_FIELDS are extra verification
+    # columns we append only to the debug file.
+    TEMPLATE_FIELDS = [
+        "Country/Region name",
+        "Country Name and Code",
+        "Name of entity",
+        "Address of entity",
+        "ZIP Code",
+        "Nature of entity",
+        "Date of acquiring the interest",
+        "Initial value of the investment",
+        "Peak value of investment during the Period",
+        "Closing balance",
+        "Total gross amount paid/credited with respect to the holding during the period",
+        "Total gross proceeds from sale or redemption of investment during the period",
+    ]
+    DEBUG_FIELDS = [
+        "Peak date",
+        "Peak price (USD)",
+        "Closing date",
+        "Closing price (USD)",
+    ]
+
+    # Build one dict per acquisition-date lot.
+    rows = []
+    for date_key in sorted(aggregated.keys(), key=parse_date):
+        data = aggregated[date_key]
+
+        # Get SBI TT rate for acquisition date
+        acquisition_date = parse_date(data["date_acquired"])
+        acquisition_date_key = acquisition_date.date()
+
+        # A lot can only be held during the reporting period if it was
+        # acquired on or before 31 Dec of the reporting year.
+        if acquisition_date.year > reporting_year:
+            print(
+                f"Skipping lot acquired {data['date_acquired']}: vested after "
+                f"reporting year {reporting_year}, so not held during the period."
+            )
+            continue
+
+        if acquisition_date_key not in sbi_rates_cache:
+            sbi_rates_cache[acquisition_date_key] = get_sbi_tt_rate(
+                acquisition_date, pdf_dir
+            )
+
+        acquisition_sbi_rate = sbi_rates_cache[acquisition_date_key]
+
+        # Calculate initial value in INR
+        initial_value_inr = (
+            data["initial_value_usd"] * acquisition_sbi_rate
+            if acquisition_sbi_rate
+            else None
+        )
+
+        # Calculate peak and closing values using the REPORTING year's
+        # price series -- identical reporting period for every lot.
+        (
+            peak_value,
+            closing_balance,
+            peak_date_dt,
+            peak_price_usd,
+            closing_date_dt,
+            closing_price_usd,
+        ) = calculate_peak_and_closing(
+            data["quantity"], reporting_year, reporting_year_prices, sbi_rates_cache, pdf_dir
+        )
+
+        formatted_date = parse_date(data["date_acquired"]).strftime("%Y-%m-%d")
+
+        rows.append(
+            {
+                "Country/Region name": "United States of America",
+                "Country Name and Code": "2",
+                "Name of entity": "Amazon.com Inc",
+                "Address of entity": "410 Terry Ave N Seattle WA 98109 United States",
+                "ZIP Code": "98109",
+                "Nature of entity": "Company",
+                "Date of acquiring the interest": formatted_date,
+                "Initial value of the investment": (
+                    str(round(initial_value_inr)) if initial_value_inr else "N/A"
+                ),
+                "Peak value of investment during the Period": (
+                    str(round(peak_value)) if peak_value else "N/A"
+                ),
+                "Closing balance": (
+                    str(round(closing_balance)) if closing_balance else "N/A"
+                ),
+                "Total gross amount paid/credited with respect to the holding during the period": "0",
+                "Total gross proceeds from sale or redemption of investment during the period": "0",
+                "Peak date": peak_date_dt.strftime("%Y-%m-%d"),
+                "Peak price (USD)": f"{peak_price_usd:.2f}",
+                "Closing date": closing_date_dt.strftime("%Y-%m-%d"),
+                "Closing price (USD)": f"{closing_price_usd:.2f}",
+            }
+        )
+
+    # --- Write the ITR-compliant main output ---
+    # Exactly 12 columns, plain (unquoted) comma-separated values. The ITR
+    # parser does not accept quoted fields, and our values never contain
+    # commas (amounts are comma-free integers). Any stray comma is stripped
+    # defensively so it can never break the column layout.
+    def _fmt_line(values):
+        cells = [str(v).replace(",", "") for v in values]
+        return ",".join(cells)
+
+    lines = [_fmt_line(TEMPLATE_FIELDS)]
+    for row in rows:
+        lines.append(_fmt_line([row[field] for field in TEMPLATE_FIELDS]))
     with open(output_file, "w", newline="") as f:
-        fieldnames = [
-            "Country/Region name",
-            "Country Name and Code",
-            "Name of entity",
-            "Address of entity",
-            "ZIP Code",
-            "Nature of entity",
-            "Date of acquiring the interest",
-            "Initial value of the investment",
-            "Peak value of investment during the Period",
-            "Closing balance",
-            "Total gross amount paid/credited with respect to the holding during the period",
-            "Total gross proceeds from sale or redemption of investment during the period",
-        ]
+        f.write("\r\n".join(lines))
+    print(f"Wrote ITR-ready output ({len(rows)} row(s)) to: {output_file}")
 
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+    # --- Write the debug output (template columns + verification columns) ---
+    debug_file = _debug_output_path(output_file)
+    with open(debug_file, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=TEMPLATE_FIELDS + DEBUG_FIELDS)
         writer.writeheader()
-
-        # Write rows for each acquisition date
-        for date_key in sorted(aggregated.keys(), key=parse_date):
-            data = aggregated[date_key]
-
-            # Get SBI TT rate for acquisition date
-            acquisition_date = parse_date(data["date_acquired"])
-            acquisition_date_key = acquisition_date.date()
-            acquisition_year = acquisition_date.year
-            
-            if acquisition_date_key not in sbi_rates_cache:
-                sbi_rates_cache[acquisition_date_key] = get_sbi_tt_rate(
-                    acquisition_date, pdf_dir
-                )
-            
-            acquisition_sbi_rate = sbi_rates_cache[acquisition_date_key]
-            
-            # Calculate initial value in INR
-            initial_value_inr = (
-                data["initial_value_usd"] * acquisition_sbi_rate
-                if acquisition_sbi_rate
-                else None
-            )
-
-            # Calculate peak and closing values using the appropriate year's stock prices
-            stock_prices = stock_prices_by_year[acquisition_year]
-            peak_value, closing_balance = calculate_peak_and_closing(
-                data["quantity"], acquisition_year, stock_prices, sbi_rates_cache, pdf_dir
-            )
-
-            # Convert date to YYYY-MM-DD format
-            formatted_date = parse_date(data["date_acquired"]).strftime("%Y-%m-%d")
-            
-            writer.writerow(
-                {
-                    "Country/Region name": "United States of America",
-                    "Country Name and Code": "USA",
-                    "Name of entity": "Amazon.com Inc",
-                    "Address of entity": "410 Terry Ave N Seattle WA 98109 United States",
-                    "ZIP Code": "98109",
-                    "Nature of entity": "Company",
-                    "Date of acquiring the interest": formatted_date,
-                    "Initial value of the investment": (
-                        str(round(initial_value_inr)) if initial_value_inr else "N/A"
-                    ),
-                    "Peak value of investment during the Period": (
-                        str(round(peak_value)) if peak_value else "N/A"
-                    ),
-                    "Closing balance": (
-                        str(round(closing_balance)) if closing_balance else "N/A"
-                    ),
-                    "Total gross amount paid/credited with respect to the holding during the period": (
-                        str(round(initial_value_inr)) if initial_value_inr else "N/A"
-                    ),
-                    "Total gross proceeds from sale or redemption of investment during the period": "0",
-                }
-            )
+        for row in rows:
+            writer.writerow(row)
+    print(f"Wrote debug output (with verification columns) to: {debug_file}")
 
 
 if __name__ == "__main__":
@@ -241,9 +331,14 @@ if __name__ == "__main__":
     parser.add_argument("--input", "-i", required=True, help="Input RSU details CSV file")
     parser.add_argument("--output", "-o", required=True, help="Output Schedule FA A3 CSV file")
     parser.add_argument("--sbi-pdf-dir", "-s", required=True, help="SBI exchange rate PDF files directory")
+    parser.add_argument(
+        "--reporting-year", "-y", type=int, required=True,
+        help="Schedule FA reporting calendar year (Jan-Dec), e.g. 2024 for AY 2025-26. "
+             "Peak and closing values for all lots are computed over this year.",
+    )
     parser.add_argument("--ticker", "-t", default="AMZN", help="Stock ticker symbol (default: AMZN)")
 
     args = parser.parse_args()
 
-    generate_schedule_fa_a3(args.input, args.output, args.sbi_pdf_dir, args.ticker)
+    generate_schedule_fa_a3(args.input, args.output, args.sbi_pdf_dir, args.reporting_year, args.ticker)
     print("Schedule FA A3 report generated successfully!")

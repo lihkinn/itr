@@ -1,0 +1,11 @@
+# Personal financial data and generated reports — never commit these
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
